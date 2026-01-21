@@ -27,6 +27,9 @@ import com.example.quizapp.entity.StudentQuiz;
 import com.example.quizapp.repository.StudentQuizRepository;
 import java.util.HashMap;
 import java.util.Map;
+import org.springframework.http.ResponseEntity;
+import org.springframework.http.HttpStatus;
+import java.util.ArrayList;
 
 @RestController
 @RequestMapping("/api/v1")
@@ -256,4 +259,163 @@ public class AuthController {
                 ))
                 .collect(Collectors.toList());
     }
+
+    // ================= GET QUIZZES ASSIGNED TO STUDENT =================
+    @GetMapping("/quiz/assigned")
+    public List<Map<String, Object>> getQuizzesAssignedToStudent(@RequestParam("studentId") Long studentId) {
+        return studentQuizRepo.findAll().stream()
+                .filter(sq -> sq.getStudent() != null && sq.getStudent().getId().equals(studentId))
+                .map(sq -> {
+                    Map<String, Object> quizMap = new HashMap<>();
+                    quizMap.put("quizId", sq.getQuiz() != null ? sq.getQuiz().getId() : null);
+                    quizMap.put("title", sq.getQuiz() != null ? sq.getQuiz().getTitle() : "");
+                    quizMap.put("assignedBy", (sq.getQuiz() != null && sq.getQuiz().getTeacher() != null) ? sq.getQuiz().getTeacher().getName() : "");
+                    quizMap.put("coins", sq.getCoins());
+                    quizMap.put("completed", sq.isCompleted());
+                    quizMap.put("timeLimit", sq.getQuiz() != null ? sq.getQuiz().getTimeLimit() : null);
+                    quizMap.put("questionsCount", (sq.getQuiz() != null && sq.getQuiz().getQuestions() != null) ? sq.getQuiz().getQuestions().size() : 0);
+                    return quizMap;
+                })
+                .collect(Collectors.toList());
+    }
+
+    // ================= GET QUESTIONS FOR STUDENT'S ASSIGNED QUIZ =================
+    @GetMapping("/student/quiz/questions")
+    public List<Map<String, Object>> getQuestionsForStudentQuiz(
+            @RequestParam("studentId") Long studentId,
+            @RequestParam("quizId") Long quizId) {
+        // Check if the student is assigned this quiz
+        boolean assigned = studentQuizRepo.findAll().stream()
+            .anyMatch(sq -> sq.getStudent() != null && sq.getStudent().getId().equals(studentId)
+                         && sq.getQuiz() != null && sq.getQuiz().getId().equals(quizId));
+        if (!assigned) {
+            return List.of(); // or throw error if preferred
+        }
+        // Fetch quiz and its questions
+        Optional<Quiz> quizOpt = quizRepo.findById(quizId);
+        if (quizOpt.isEmpty() || quizOpt.get().getQuestions() == null) {
+            return List.of();
+        }
+        return quizOpt.get().getQuestions().stream().map(q -> {
+            Map<String, Object> questionMap = new HashMap<>();
+            questionMap.put("id", q.getId());
+            questionMap.put("text", q.getText());
+            questionMap.put("points", q.getPoints());
+            questionMap.put("type", q.getType());
+            questionMap.put("options", q.getOptions());
+            // Do NOT include correct answer
+            return questionMap;
+        }).collect(Collectors.toList());
+    }
+
+    // ================= SUBMIT QUIZ AND GET RESULT =================
+@SuppressWarnings("unused")
+@PostMapping("/student/quiz/submit")
+public ResponseEntity<Map<String, Object>> submitQuiz(
+        @RequestParam("studentId") Long studentId,
+        @RequestParam("quizId") Long quizId,
+        @RequestBody Map<String, Object> answers // questionId (as String) -> answer (String or List<String>)
+) {
+    // Validate student and quiz assignment
+    Optional<User> studentOpt = userRepo.findById(studentId);
+    if (studentOpt.isEmpty()) {
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(Map.of("error", "Student not found"));
+    }
+    Optional<Quiz> quizOpt = quizRepo.findById(quizId);
+    if (quizOpt.isEmpty()) {
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(Map.of("error", "Quiz not found"));
+    }
+    Quiz quiz = quizOpt.get();
+    User student = studentOpt.get();
+
+    // Find StudentQuiz assignment
+    Optional<StudentQuiz> studentQuizOpt = studentQuizRepo.findAll().stream()
+        .filter(sq -> sq.getStudent() != null && sq.getStudent().getId().equals(studentId)
+                   && sq.getQuiz() != null && sq.getQuiz().getId().equals(quizId))
+        .findFirst();
+    if (studentQuizOpt.isEmpty()) {
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(Map.of("error", "Quiz not assigned to student"));
+    }
+    StudentQuiz studentQuiz = studentQuizOpt.get();
+    if (studentQuiz.isCompleted()) {
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(Map.of("error", "Quiz already completed"));
+    }
+
+    // Evaluate answers and add coins for each correct answer
+    int totalScore = 0;
+    int totalPossible = 0;
+    int correctCount = 0;
+    int totalQuestions = quiz.getQuestions() != null ? quiz.getQuestions().size() : 0;
+    List<Map<String, Object>> questionResults = new ArrayList<>();
+    int coinsAdded = 0;
+
+    if (quiz.getQuestions() != null) {
+        for (Question q : quiz.getQuestions()) {
+            totalPossible += q.getPoints();
+            Object submitted = answers.get(String.valueOf(q.getId()));
+            boolean correct = false;
+            if (submitted != null) {
+                try {
+                    int correctIndex = q.getCorrect();
+                    int submittedIndex = Integer.parseInt(submitted.toString());
+                    if (correctIndex == submittedIndex) {
+                        correct = true;
+                    }
+                } catch (Exception e) {
+                    // ignore parse errors, treat as incorrect
+                }
+            }
+            if (correct) {
+                totalScore += q.getPoints();
+                correctCount++;
+                // Add coins for each correct answer
+                student.setCoins(student.getCoins() + q.getPoints());
+                coinsAdded += q.getPoints();
+            }
+            Map<String, Object> qResult = new HashMap<>();
+            qResult.put("questionId", q.getId());
+            qResult.put("correct", correct);
+            qResult.put("points", q.getPoints());
+            questionResults.add(qResult);
+        }
+    }
+
+    // Save updated coins for student
+    userRepo.save(student);
+
+    // Check if passed
+    boolean passed = totalScore >= quiz.getPassingScore();
+
+    // Mark as completed
+    studentQuiz.setCompleted(true);
+    studentQuizRepo.save(studentQuiz);
+
+    // Prepare result
+    Map<String, Object> result = new HashMap<>();
+    result.put("score", totalScore);
+    result.put("totalPossible", totalPossible);
+    result.put("correctCount", correctCount);
+    result.put("totalQuestions", totalQuestions);
+    result.put("passed", passed);
+    result.put("coinsAdded", coinsAdded);
+    result.put("questionResults", questionResults);
+    result.put("totalCoins", student.getCoins());
+
+    return ResponseEntity.ok(result);
 }
+
+    // ================= GET STUDENT COINS BY ID =================
+    @GetMapping("/student/coins")
+    public ResponseEntity<Map<String, Object>> getStudentCoins(@RequestParam("id") Long id) {
+        Optional<User> userOpt = userRepo.findById(id);
+        if (userOpt.isEmpty()) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("error", "User not found"));
+        }
+        User user = userOpt.get();
+        if (user.getRole() == null || !user.getRole().getName().equalsIgnoreCase("STUDENT")) {
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(Map.of("error", "User is not a student"));
+        }
+        return ResponseEntity.ok(Map.of("id", user.getId(), "coins", user.getCoins()));
+    }
+}
+
